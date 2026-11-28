@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Xbox One HDD Tool installer (WiX v3 schema).
+  Builds on Linux with msitools' wixl:   wixl -a x64 -D Version=1.5.0 -D SourceDir=stage -o out.msi XboxHddTool.wxs
+  and on Windows with WiX v3 candle/light.
+  The UpgradeCode must never change: it is how newer versions replace older ones.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="Xbox One HDD Tool"
+           Language="1033"
+           Version="$(var.Version)"
+           Manufacturer="Xbox One HDD Tool contributors"
+           UpgradeCode="A7A626D5-0957-5505-A409-B4C47A997B92">
+
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64"
+             Description="Xbox One HDD Tool $(var.Version)"
+             Comments="Upgrade, build and repair Xbox One internal hard drives. Not affiliated with Microsoft."/>
+
+    <Media Id="1" Cabinet="app.cab" EmbedCab="yes"/>
+
+    <!-- Installing a newer version removes the older one first -->
+    <Upgrade Id="A7A626D5-0957-5505-A409-B4C47A997B92">
+      <UpgradeVersion Property="OLDERFOUND" Minimum="0.0.0" Maximum="$(var.Version)" IncludeMinimum="yes" IncludeMaximum="no"/>
+      <UpgradeVersion Property="NEWERFOUND" Minimum="$(var.Version)" IncludeMinimum="no" OnlyDetect="yes"/>
+    </Upgrade>
+    <Condition Message="A newer version of Xbox One HDD Tool is already installed.">NOT NEWERFOUND</Condition>
+    <InstallExecuteSequence>
+      <RemoveExistingProducts After="InstallInitialize"/>
+    </InstallExecuteSequence>
+
+    <Icon Id="AppIcon.ico" SourceFile="$(var.SourceDir)/app.ico"/>
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico"/>
+    <Property Id="ARPCOMMENTS" Value="Upgrade, build and repair Xbox One internal hard drives."/>
+    <Property Id="ARPNOMODIFY" Value="1"/>
+    <Property Id="ARPNOREPAIR" Value="1"/>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="Xbox One HDD Tool">
+          <Component Id="MainExe" Guid="DB1E4964-2608-530A-B91F-646986841F95" Win64="yes">
+            <File Id="XboxHddToolExe" Name="XboxHddTool.exe" Source="$(var.SourceDir)/XboxHddTool.exe" KeyPath="yes"/>
+          </Component>
+          <Component Id="Manual" Guid="A3D50F28-72FE-56B3-AEC2-EB9DEE389DC8" Win64="yes">
+            <File Id="ManualPdf" Name="Xbox One HDD Tool Manual.pdf" Source="$(var.SourceDir)/manual.pdf" KeyPath="yes"/>
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="StartMenu" Guid="DA1C3196-1561-5E47-BEF9-2D9D789E9C7C" Win64="yes">
+          <Shortcut Id="AppShortcut" Name="Xbox One HDD Tool" Description="Upgrade, build and repair Xbox One internal hard drives"
+                    Target="[INSTALLDIR]XboxHddTool.exe" WorkingDirectory="INSTALLDIR" Icon="AppIcon.ico"/>
+          <Shortcut Id="ManualShortcut" Name="Xbox One HDD Tool Manual" Target="[INSTALLDIR]Xbox One HDD Tool Manual.pdf"
+                    WorkingDirectory="INSTALLDIR"/>
+          <RegistryValue Root="HKLM" Key="Software\XboxHddTool" Name="Installed" Type="integer" Value="1" KeyPath="yes"/>
+        </Component>
+      </Directory>
+    </Directory>
+
+    <Feature Id="Main" Title="Xbox One HDD Tool" Level="1">
+      <ComponentRef Id="MainExe"/>
+      <ComponentRef Id="Manual"/>
+      <ComponentRef Id="StartMenu"/>
+    </Feature>
+  </Product>
+</Wix>
