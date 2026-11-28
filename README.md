@@ -10,6 +10,10 @@
   Windows 10 and 11
 </p>
 
+<p align="center">
+  <a href="https://www.buymeacoffee.com/Gmorb" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" height="45"></a>
+</p>
+
 ---
 
 ## What it does
@@ -121,6 +125,14 @@ To run from source on Windows, double-click `src/Start Xbox HDD Tool.cmd`.
 - **XFiX**: `create_xbox_drive.bat` and the guides on GBAtemp.
 - **A1DR1K**: discovered the 500 GB, 1 TB and 2 TB disk GUIDs.
 - The **Inter** typeface (SIL Open Font License) and **DejaVu Sans Mono** are used in the manual. Their licences are in `docs/fonts`.
+
+## Support
+
+Xbox One HDD Tool is free and built in my spare time. If it helped you upgrade or rescue a console, a coffee helps cover the costs of maintaining it, such as the **drives and adapters** I test with and the **time** I spend on fixes and new features.
+
+<a href="https://www.buymeacoffee.com/Gmorb" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" height="45"></a>
+
+Every donation is appreciated, and the tool will always stay free. Thank you!
 
 ## License
 
