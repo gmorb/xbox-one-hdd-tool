@@ -27,6 +27,7 @@
 | **Back up / Restore** | Copies Xbox partitions to a folder on your PC and back. |
 | **Check** | Finds and repairs file system errors on every Xbox partition. |
 | **Wipe** | Removes everything, leaving an empty disk. |
+| **Series X\|S drive** | Backs up, clones or restores a Series X or Series S internal SSD sector by sector, including a failing one. Experimental. |
 
 It produces exactly the same partition layout, sizes and GUIDs as XFiX's `create_xbox_drive.bat` and the scripts before it. Drives built with it have been booted in a retail console. The app also checks its own work at every step.
 
@@ -60,9 +61,23 @@ Windows asks for administrator rights when the app starts, because it partitions
 
 If the original drive is dead, use **new drive**, then **USB update**. Run *Offline system update* from the console's Startup Troubleshooter. The [manual](docs/Xbox-One-HDD-Tool-Manual.pdf) walks through every task.
 
+## Xbox Series X|S drives (experimental)
+
+Series X and Series S consoles tie their internal SSD to the console and start up from a hidden area on it. A full sector-by-sector clone of a console's own drive has booted that console in public tests. A drive from another console doesn't boot, and a blank drive can't be set up from a PC. So the **series x|s** task makes complete copies:
+
+- **Back up to an image:** reads every sector into an `.img` file, checks it with SHA-256, and saves `.json` and `.sha256` details next to it.
+- **Clone to another drive:** copies every sector straight onto a replacement SSD and verifies it.
+- **Restore an image:** writes a saved image onto a replacement SSD and verifies it.
+
+**Salvage mode** is always on. Unreadable areas are retried one sector at a time, and only the sectors that still fail are zero-filled and listed.
+
+Some things aren't known yet: whether the console accepts a *larger* drive, and whether it accepts SSDs other than the original WD SN530 variant. This feature hasn't been tried with a real Series SSD yet. Rehearse with the 8 GB test drive, and keep the original until a copy has booted.
+
+> If Windows offers to initialise the Series drive when you connect it, choose **Cancel**. Initialising destroys data that can't be recreated.
+
 ## Practise first
 
-Under **Test drives** on the home screen you can create virtual 500 GB, 2 TB and 4 TB drives. They're stored as small, expandable files on your PC. Windows treats them as real disks, so you can rehearse a whole upgrade without touching hardware. While test drives are connected, a lock lets tasks change only test drives.
+Under **Test drives** on the home screen you can create virtual 500 GB, 2 TB and 4 TB drives, plus an 8 GB one for the Series X|S tasks. They're stored as small, expandable files on your PC. Windows treats them as real disks, so you can rehearse a whole upgrade without touching hardware. While test drives are connected, a lock lets tasks change only test drives.
 
 ## Safety
 
@@ -70,6 +85,7 @@ Under **Test drives** on the home screen you can create virtual 500 GB, 2 TB and
 - Erasing needs the disk number typed in. A real Xbox drive needs `ERASE MY XBOX DRIVE`, and the confirmation shows how much data is on it.
 - Before every write, the app confirms it is still the same physical drive. It also refuses to write GUIDs that another connected drive already uses.
 - After writing, the partition table is read back and compared field by field. Formats are verified, copies get a comparison pass, and USB update files are checked with SHA-256.
+- A drive with data Windows can't read is never shown as empty, and erasing it needs `ERASE DISK n` typed in.
 - Every run is logged to `%LOCALAPPDATA%\XboxHddTool\logs`.
 
 ## Platform support
@@ -111,7 +127,7 @@ Everything builds on Linux, including the Windows EXE and MSI:
 
 ```sh
 sudo apt-get install -y mono-devel wixl msitools zip python3-pil python3-reportlab
-./build.sh 1.5.0
+./build.sh 1.6.0
 ```
 
 Assets are written to `dist/`. The version passed in must match `$AppVersion` in `src/XboxHddTool.ps1`. See [RELEASING.md](RELEASING.md) for the release checklist.

@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.6.0 (2026-11-28)
+
+### New
+- **Xbox Series X|S drive** task (experimental):
+  - back up the internal SSD to a sector-by-sector image;
+  - clone it to a replacement drive;
+  - restore an image to a replacement drive.
+- Every copy is verified with SHA-256. Images get `.json` and `.sha256` details files.
+- Salvage mode for failing drives: unreadable areas are retried sector by sector, and only the sectors that still fail are zero-filled and listed.
+- During a Series task, the source drive is taken offline in Windows so nothing can write to it. The replacement is left offline afterwards.
+- Drives with data Windows can't read are shown as "Has data Windows can't read" instead of "Empty drive". Erasing one needs `ERASE DISK n` typed in, and building over one shows a warning.
+- An 8 GB test drive for rehearsing the Series tasks.
+
 ## 1.5.0 (2026-11-28)
 
 First public release.

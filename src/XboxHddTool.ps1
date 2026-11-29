@@ -61,7 +61,9 @@ try { Get-ChildItem -LiteralPath $PSScriptRoot -Recurse -File | Unblock-File -Er
 $GptSource = @'
 using System;
 using System.ComponentModel;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using Microsoft.Win32.SafeHandles;
 
 namespace XboxHdd
@@ -90,6 +92,258 @@ namespace XboxHdd
     // Reads and writes GPT layouts through Windows' own partition manager
     // (IOCTL_DISK_CREATE_DISK / GET_DRIVE_LAYOUT_EX / SET_DRIVE_LAYOUT_EX).
     // Struct offsets verified against winioctl.h (x64).
+    // ---- Sector-by-sector imaging (Xbox Series X|S drives) ---------------------------------
+    // Everything goes through IBlockIO so disks, image files and test doubles behave the same.
+
+    public interface IBlockIO : IDisposable
+    {
+        long Length { get; }
+        int Read(long position, byte[] buffer, int count);
+        void Write(long position, byte[] buffer, int count);
+        void Flush();
+    }
+
+    public sealed class DeviceIO : IBlockIO
+    {
+        const uint GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000, FILE_SHARE_READ_WRITE = 3, OPEN_EXISTING = 3;
+        const uint IOCTL_DISK_GET_LENGTH_INFO = 0x7405C;
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool ReadFile(SafeFileHandle h, byte[] buffer, int count, out int read, IntPtr overlapped);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool WriteFile(SafeFileHandle h, byte[] buffer, int count, out int written, IntPtr overlapped);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetFilePointerEx(SafeFileHandle h, long distance, out long newPosition, uint method);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool FlushFileBuffers(SafeFileHandle h);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool DeviceIoControl(SafeFileHandle h, uint code, IntPtr inBuf, int inSize, out long outValue, int outSize, out int returned, IntPtr overlapped);
+
+        readonly SafeFileHandle handle;
+        readonly int disk;
+        public long Length { get; private set; }
+
+        public DeviceIO(int disk, bool write)
+        {
+            this.disk = disk;
+            handle = CreateFile(@"\\.\PhysicalDrive" + disk, GENERIC_READ | (write ? GENERIC_WRITE : 0), FILE_SHARE_READ_WRITE,
+                                IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+            if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(), "Couldn't open disk " + disk);
+            long len; int ret;
+            if (!DeviceIoControl(handle, IOCTL_DISK_GET_LENGTH_INFO, IntPtr.Zero, 0, out len, 8, out ret, IntPtr.Zero))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Couldn't read the size of disk " + disk);
+            Length = len;
+        }
+
+        void Seek(long position)
+        {
+            long np;
+            if (!SetFilePointerEx(handle, position, out np, 0))
+                throw new IOException("Seek to byte " + position + " on disk " + disk + " failed", Marshal.GetHRForLastWin32Error());
+        }
+
+        public int Read(long position, byte[] buffer, int count)
+        {
+            Seek(position);
+            int read;
+            if (!ReadFile(handle, buffer, count, out read, IntPtr.Zero))
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new IOException("Read error at byte " + position + " on disk " + disk + ": " + new Win32Exception(err).Message, err);
+            }
+            return read;
+        }
+
+        public void Write(long position, byte[] buffer, int count)
+        {
+            Seek(position);
+            int written;
+            if (!WriteFile(handle, buffer, count, out written, IntPtr.Zero) || written != count)
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new IOException("Write error at byte " + position + " on disk " + disk + ": " + new Win32Exception(err).Message, err);
+            }
+        }
+
+        public void Flush() { FlushFileBuffers(handle); }
+        public void Dispose() { handle.Dispose(); }
+    }
+
+    public sealed class FileIO : IBlockIO
+    {
+        readonly FileStream fs;
+        public FileIO(string path, bool write)
+        {
+            fs = write ? new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, 1 << 20)
+                       : new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20);
+        }
+        public long Length { get { return fs.Length; } }
+        public int Read(long position, byte[] buffer, int count)
+        {
+            fs.Position = position;
+            int total = 0;
+            while (total < count) { int n = fs.Read(buffer, total, count - total); if (n <= 0) break; total += n; }
+            return total;
+        }
+        public void Write(long position, byte[] buffer, int count) { fs.Position = position; fs.Write(buffer, 0, count); }
+        public void Flush() { fs.Flush(true); }
+        public void Dispose() { fs.Dispose(); }
+    }
+
+    // Copies Length bytes from Source to every Destination, hashing as it goes.
+    // Unreadable areas are retried sector by sector; sectors that still fail are written as zeros and recorded.
+    public sealed class RawCopy : IDisposable
+    {
+        readonly IBlockIO source;
+        readonly IBlockIO[] destinations;
+        readonly int sector;
+        readonly byte[] buffer, one;
+        readonly SHA256 sha = SHA256.Create();
+        public readonly long Length;
+        public long Position { get; private set; }
+        public long BadSectorCount { get; private set; }
+        public readonly System.Collections.Generic.List<long> BadSectors = new System.Collections.Generic.List<long>();
+        public string Hash { get; private set; }
+        public bool Done { get { return Position >= Length; } }
+
+        public RawCopy(IBlockIO source, IBlockIO[] destinations, long length, int sectorSize, int bufferBytes)
+        {
+            if (sectorSize <= 0 || bufferBytes % sectorSize != 0) throw new ArgumentException("Buffer must be a whole number of sectors");
+            if (length % sectorSize != 0) throw new ArgumentException("Length must be a whole number of sectors");
+            this.source = source; this.destinations = destinations; this.sector = sectorSize; this.Length = length;
+            buffer = new byte[bufferBytes];
+            one = new byte[sectorSize];
+        }
+
+        int ReadFully(long position, byte[] target, int count)
+        {
+            int total = 0;
+            while (total < count)
+            {
+                int n;
+                if (total == 0) n = source.Read(position, target, count);
+                else
+                {
+                    byte[] rest = new byte[count - total];
+                    n = source.Read(position + total, rest, rest.Length);
+                    Buffer.BlockCopy(rest, 0, target, total, n);
+                }
+                if (n <= 0) break;
+                total += n;
+            }
+            return total;
+        }
+
+        void ReadChunk(long position, int count)
+        {
+            try
+            {
+                if (ReadFully(position, buffer, count) == count) return;
+            }
+            catch (IOException) { }
+            // Salvage: go sector by sector so one bad spot only costs one sector
+            for (int off = 0; off < count; off += sector)
+            {
+                bool ok = false;
+                try { ok = source.Read(position + off, one, sector) == sector; } catch (IOException) { }
+                if (ok) Buffer.BlockCopy(one, 0, buffer, off, sector);
+                else
+                {
+                    Array.Clear(buffer, off, sector);
+                    BadSectorCount++;
+                    if (BadSectors.Count < 100000) BadSectors.Add((position + off) / sector);
+                }
+            }
+        }
+
+        // Processes up to 'budget' bytes; call repeatedly until Done, then call Finish.
+        public void Step(long budget)
+        {
+            long end = Math.Min(Length, Position + Math.Max(budget, buffer.Length));
+            while (Position < end)
+            {
+                int count = (int)Math.Min(buffer.Length, end - Position);
+                ReadChunk(Position, count);
+                foreach (var d in destinations) d.Write(Position, buffer, count);
+                sha.TransformBlock(buffer, 0, count, null, 0);
+                Position += count;
+            }
+        }
+
+        public void Finish()
+        {
+            sha.TransformFinalBlock(new byte[0], 0, 0);
+            Hash = BitConverter.ToString(sha.Hash).Replace("-", "");
+            foreach (var d in destinations) d.Flush();
+        }
+
+        public void Dispose() { sha.Dispose(); }
+    }
+
+    // Hashes the first Length bytes of a disk or file, for verification after a copy.
+    public sealed class RawHash : IDisposable
+    {
+        readonly IBlockIO io;
+        readonly byte[] buffer;
+        readonly SHA256 sha = SHA256.Create();
+        public readonly long Length;
+        public long Position { get; private set; }
+        public string Hash { get; private set; }
+        public bool Done { get { return Position >= Length; } }
+
+        public RawHash(IBlockIO io, long length, int bufferBytes) { this.io = io; Length = length; buffer = new byte[bufferBytes]; }
+
+        public void Step(long budget)
+        {
+            long end = Math.Min(Length, Position + Math.Max(budget, buffer.Length));
+            while (Position < end)
+            {
+                int count = (int)Math.Min(buffer.Length, end - Position);
+                int total = 0;
+                while (total < count)
+                {
+                    byte[] tmp = total == 0 ? buffer : new byte[count - total];
+                    int n = io.Read(Position + total, tmp, count - total);
+                    if (n <= 0) throw new IOException("Unexpected end of data at byte " + (Position + total));
+                    if (total > 0) Buffer.BlockCopy(tmp, 0, buffer, total, n);
+                    total += n;
+                }
+                sha.TransformBlock(buffer, 0, count, null, 0);
+                Position += count;
+            }
+        }
+
+        public string Finish()
+        {
+            sha.TransformFinalBlock(new byte[0], 0, 0);
+            Hash = BitConverter.ToString(sha.Hash).Replace("-", "");
+            return Hash;
+        }
+
+        public void Dispose() { sha.Dispose(); }
+    }
+
+    public static class Raw
+    {
+        // True when the first bytes of a disk contain anything but zeros (used to spot drives Windows can't read)
+        public static bool HasData(int disk, int bytes)
+        {
+            try
+            {
+                using (var d = new DeviceIO(disk, false))
+                {
+                    var b = new byte[bytes];
+                    int n = d.Read(0, b, bytes);
+                    for (int i = 0; i < n; i++) if (b[i] != 0) return true;
+                    return false;
+                }
+            }
+            catch { return false; }
+        }
+    }
+
     public static class Native
     {
         [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
@@ -383,7 +637,7 @@ function Test-LayoutFits($layout, [uint64]$diskBytes) {
     return ($diskBytes -ge $need) -and ((Get-UserMB $layout $diskBytes) -gt 0)
 }
 
-$AppVersion = '1.5.0'
+$AppVersion = '1.6.0'
 $GdiskPath = Join-Path $PSScriptRoot 'bin\gdisk64.exe'
 $LogDir    = Join-Path $env:LOCALAPPDATA 'XboxHddTool\logs'
 New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
@@ -395,6 +649,7 @@ $ErrorActionPreference = 'Stop'
 $script:cur = -1
 $script:warnings = 0
 $script:restartShell = $false
+$script:reOnline = @()
 
 function Log([string]$m, [string]$lvl = 'info') {
     $prefix = switch ($lvl) { 'ok' { '  OK  ' } 'warn' { ' WARN ' } 'error' { ' FAIL ' } 'cmd' { '   >  ' } default { '      ' } }
@@ -1056,6 +1311,159 @@ function Do-Usb {
     } finally { if ($zip) { $zip.Dispose() } }
 }
 
+function Assert-NotSystemDisk([int]$n) {
+    $d = Get-Disk -Number $n
+    if ($d.IsBoot -or $d.IsSystem) { throw "Disk $n is a Windows boot or system disk. It can't be used." }
+    if (Get-Partition -DiskNumber $n -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter -eq 'C' }) { throw "Disk $n contains drive C:. It can't be used." }
+    return $d
+}
+
+function Set-DiskOfflineFor([int]$n, [string]$why) {
+    $d = Get-Disk -Number $n
+    if (-not $d.IsOffline) {
+        Set-Disk -Number $n -IsOffline $true
+        Log "Disk $n taken offline in Windows ($why)" 'ok'
+        return $true
+    }
+    return $false
+}
+
+function Run-RawCopy($copy, [string]$what) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $lastBad = 0
+    while (-not $copy.Done) {
+        Check-Cancel
+        $copy.Step(128MB)
+        $secs = [math]::Max([double]1, [double]$sw.Elapsed.TotalSeconds)
+        $rate = [double]$copy.Position / $secs
+        $eta = if ($rate -gt 0) { [TimeSpan]::FromSeconds(([double]$copy.Length - [double]$copy.Position) / $rate) } else { [TimeSpan]::Zero }
+        Set-Pct ([double]$copy.Position / [math]::Max([double]1, [double]$copy.Length))
+        $sync.Detail = "{0} of {1}  ({2}/s, about {3:hh\:mm} left){4}" -f (Format-Size $copy.Position), (Format-Size $copy.Length), (Format-Size $rate), $eta,
+            $(if ($copy.BadSectorCount) { "  Unreadable sectors: $($copy.BadSectorCount)" } else { '' })
+        if ($copy.BadSectorCount -gt $lastBad) {
+            Warn ("Unreadable area near byte {0:N0}; {1} sector(s) so far were filled with zeros" -f $copy.Position, $copy.BadSectorCount)
+            $lastBad = $copy.BadSectorCount
+        }
+    }
+    $copy.Finish()
+    $sync.Detail = ''
+    Log ("{0}: {1} in {2:N0} min, SHA-256 {3}" -f $what, (Format-Size $copy.Length), $sw.Elapsed.TotalMinutes, $copy.Hash) 'ok'
+}
+
+function Run-RawVerify($io, [int64]$length, [string]$expected, [string]$what) {
+    $h = New-Object XboxHdd.RawHash($io, $length, 4MB)
+    try {
+        while (-not $h.Done) {
+            Check-Cancel
+            $h.Step(256MB)
+            Set-Pct ([double]$h.Position / [math]::Max([double]1, [double]$length))
+            $sync.Detail = "Checked {0} of {1}" -f (Format-Size $h.Position), (Format-Size $length)
+        }
+        $got = $h.Finish()
+        $sync.Detail = ''
+        if ($got -ne $expected) { throw "$what doesn't match what was read (SHA-256 $got, expected $expected). Don't rely on it; try another adapter or drive." }
+        Log "Verified: $what matches byte for byte (SHA-256)" 'ok'
+    } finally { $h.Dispose() }
+}
+
+function Do-Series {
+    $mode = $plan.SeriesMode
+    switch ($mode) {
+        'backup'  { Define-Steps @('Check the drive', 'Read every sector into the image', 'Verify the image', 'Save the image details') }
+        'clone'   { Define-Steps @('Check the drives', 'Copy every sector', 'Verify the new drive') }
+        'restore' { Define-Steps @('Check the image and the drive', 'Write the image to the drive', 'Verify the drive') }
+    }
+    Next-Step
+    $sectorSize = 512
+    if ($mode -in 'backup', 'clone') {
+        $s = Resolve-Disk $plan.SourceIdent 'source'
+        $sd = Assert-NotSystemDisk $s
+        $sectorSize = [int]$sd.LogicalSectorSize
+        Log ("Source: disk {0}, {1}, serial {2}, {3}, {4}-byte sectors" -f $s, $sd.FriendlyName, ([string]$sd.SerialNumber).Trim(), (Format-Size $sd.Size), $sectorSize)
+        # Offline means Windows can't mount or write anything on the source while it's read
+        if (Set-DiskOfflineFor $s 'so nothing writes to it while it is read') { $script:reOnline += $s }
+        $srcIo = New-Object XboxHdd.DeviceIO($s, $false)
+        $length = [int64]$srcIo.Length
+    } else {
+        if (-not (Test-Path -LiteralPath $plan.ImagePath)) { throw "The image file $($plan.ImagePath) doesn't exist." }
+        $meta = $null
+        if (Test-Path -LiteralPath "$($plan.ImagePath).json") {
+            try { $meta = Get-Content -LiteralPath "$($plan.ImagePath).json" -Raw | ConvertFrom-Json } catch { Warn "The image details file couldn't be read." }
+        }
+        if ($meta -and $meta.SectorSize) { $sectorSize = [int]$meta.SectorSize }
+        $srcIo = New-Object XboxHdd.FileIO($plan.ImagePath, $false)
+        $length = [int64]$srcIo.Length
+        if ($length % $sectorSize -ne 0) { throw "The image size isn't a whole number of $sectorSize-byte sectors. It may be incomplete." }
+        if ($meta) { Log ("Image of {0} (serial {1}), {2}, made {3}" -f $meta.Model, $meta.Serial, (Format-Size $length), $meta.Created) }
+        else { Warn 'No image details file (.json) was found next to the image, so it can only be checked against itself.' }
+    }
+
+    $dstIo = $null
+    try {
+        if ($mode -in 'clone', 'restore') {
+            $t = Resolve-Disk $plan.TargetIdent 'target'
+            $td = Assert-NotSystemDisk $t
+            if ($mode -eq 'clone' -and $t -eq $s) { throw 'The source and the target are the same disk.' }
+            if ([int64]$td.Size -lt $length) { throw ("Disk {0} is {1}, smaller than the {2} to be written." -f $t, (Format-Size $td.Size), (Format-Size $length)) }
+            if ([int]$td.LogicalSectorSize -ne $sectorSize) { throw "Disk $t uses $($td.LogicalSectorSize)-byte sectors but the source uses $sectorSize-byte sectors. A sector-by-sector copy between them wouldn't be valid." }
+            if ([int64]$td.Size -gt $length) { Warn ("Disk {0} is larger than the source. The extra {1} stays unused; it isn't known whether the console accepts a larger drive." -f $t, (Format-Size ([double]$td.Size - $length))) }
+            Stop-Autoplay
+            Assert-Disk $plan.TargetIdent 'target'
+            if ($td.IsReadOnly) { Set-Disk -Number $t -IsReadOnly $false }
+            $null = Set-DiskOfflineFor $t 'so Windows releases it for writing'
+            $dstIo = New-Object XboxHdd.DeviceIO($t, $true)
+        } else {
+            $dir = Split-Path $plan.ImagePath
+            [void][IO.Directory]::CreateDirectory($dir)
+            $drive = New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($plan.ImagePath))
+            if ($drive.DriveFormat -eq 'FAT32' -and $length -gt 4GB) { throw "The image is bigger than 4 GB, but $($drive.Name) is FAT32. Save it to an NTFS or exFAT drive." }
+            if ([double]$drive.AvailableFreeSpace -lt [double]$length + 64MB) { throw ("The image needs {0}, but {1} has {2} free." -f (Format-Size $length), $drive.Name, (Format-Size $drive.AvailableFreeSpace)) }
+            $dstIo = New-Object XboxHdd.FileIO($plan.ImagePath, $true)
+        }
+
+        Next-Step
+        $copy = New-Object XboxHdd.RawCopy($srcIo, [XboxHdd.IBlockIO[]]@($dstIo), $length, $sectorSize, 4MB)
+        try { Run-RawCopy $copy $(switch ($mode) { 'backup' { 'Image written' } 'clone' { 'Drive copied' } default { 'Image written to the drive' } }) }
+        finally { $copy.Dispose() }
+        if ($copy.BadSectorCount) {
+            $first = @($copy.BadSectors | Select-Object -First 20) -join ', '
+            Warn ("{0} sector(s) couldn't be read and were filled with zeros. First ones (sector numbers): {1}" -f $copy.BadSectorCount, $first)
+        }
+        if ($mode -eq 'restore' -and $meta -and $meta.SHA256) {
+            if ($copy.Hash -eq $meta.SHA256) { Log 'The image matches the checksum recorded when it was made' 'ok' }
+            else { throw "The image doesn't match the checksum recorded when it was made. The image file is damaged; the drive was written from it but shouldn't be trusted." }
+        }
+        $dstIo.Dispose(); $dstIo = $null
+
+        Next-Step
+        if ($mode -eq 'backup') { $vio = New-Object XboxHdd.FileIO($plan.ImagePath, $false) } else { $vio = New-Object XboxHdd.DeviceIO($t, $false) }
+        try { Run-RawVerify $vio $length $copy.Hash $(if ($mode -eq 'backup') { 'The image file' } else { "Disk $t" }) } finally { $vio.Dispose() }
+
+        if ($mode -eq 'backup') {
+            Next-Step
+            $info = [ordered]@{
+                Tool = "Xbox One HDD Tool $($sync.Version)"; Created = (Get-Date).ToString('s')
+                Model = $sd.FriendlyName; Serial = ([string]$sd.SerialNumber).Trim(); Bus = [string]$sd.BusType
+                Size = $length; SectorSize = $sectorSize; SHA256 = $copy.Hash
+                UnreadableSectors = $copy.BadSectorCount; UnreadableSectorList = @($copy.BadSectors | Select-Object -First 5000)
+            }
+            $info | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath "$($plan.ImagePath).json" -Encoding UTF8
+            "$($copy.Hash.ToLowerInvariant()) *$(Split-Path $plan.ImagePath -Leaf)" | Set-Content -LiteralPath "$($plan.ImagePath).sha256" -Encoding ASCII
+            Log "Saved $($plan.ImagePath).json and .sha256 next to the image" 'ok'
+        }
+    } finally {
+        if ($dstIo) { $dstIo.Dispose() }
+        $srcIo.Dispose()
+    }
+
+    $badNote = if ($copy.BadSectorCount) { " $($copy.BadSectorCount) unreadable sector(s) were filled with zeros; if any were in the system area, the copy may not boot." } else { '' }
+    $sync.NextSteps = switch ($mode) {
+        'backup'  { "The image is saved and verified. Keep it, with its .json and .sha256 files, somewhere safe: it is the only way to restore this console's drive.$badNote" }
+        'clone'   { "Disk $t is an exact copy and was verified. It's left offline in Windows so Windows can't change it; you can unplug it now. It will only work in the console the original came from.$badNote" }
+        'restore' { "The image was written to disk $t and verified. It's left offline in Windows so Windows can't change it; you can unplug it now. It will only work in the console the image came from." }
+    }
+}
+
 # ---------------------------------------------------------------- Entry
 try {
     if (-not $plan -or -not $plan.Mode) { throw 'The task started without any instructions. Nothing was changed. Please report this with the log.' }
@@ -1076,6 +1484,7 @@ try {
         'check'   { Do-Check }
         'wipe'    { Do-Wipe }
         'usb'     { Do-Usb }
+        'series'  { Do-Series }
         default   { throw "Unknown task '$($plan.Mode)'. Nothing was changed." }
     }
     if ($script:cur -lt 0) { throw 'The task finished without running any steps. Nothing was changed. Please report this with the log.' }
@@ -1099,6 +1508,7 @@ try {
     Log ("        at line {0}: {1}" -f $_.InvocationInfo.ScriptLineNumber, $_.InvocationInfo.Line.Trim())
 } finally {
     if ($script:restartShell) { Start-Service ShellHWDetection -ErrorAction SilentlyContinue }
+    foreach ($n in $script:reOnline) { try { Set-Disk -Number $n -IsOffline $false -ErrorAction Stop; Log "Disk $n is back online" } catch { } }
     $sync.Finished = $true
 }
 '@
@@ -1497,6 +1907,7 @@ $Xaml = @'
             <RadioButton x:Name="NavCheck"   Style="{StaticResource Pivot}" GroupName="nav" Content="check"/>
             <RadioButton x:Name="NavWipe"    Style="{StaticResource Pivot}" GroupName="nav" Content="wipe"/>
             <RadioButton x:Name="NavUsb"     Style="{StaticResource Pivot}" GroupName="nav" Content="usb update"/>
+            <RadioButton x:Name="NavSeries"  Style="{StaticResource Pivot}" GroupName="nav" Content="series x|s"/>
             <RadioButton x:Name="NavHelp"    Style="{StaticResource Pivot}" GroupName="nav" Content="help"/>
           </StackPanel>
         </ScrollViewer>
@@ -1519,7 +1930,7 @@ $Xaml = @'
             <ColumnDefinition Width="178"/><ColumnDefinition Width="178"/><ColumnDefinition Width="178"/><ColumnDefinition Width="178"/>
           </Grid.ColumnDefinitions>
           <Grid.RowDefinitions>
-            <RowDefinition Height="178"/><RowDefinition Height="178"/><RowDefinition Height="178"/>
+            <RowDefinition Height="178"/><RowDefinition Height="178"/><RowDefinition Height="178"/><RowDefinition Height="120"/>
           </Grid.RowDefinitions>
 
           <Button x:Name="TileUpgrade" Grid.Row="0" Grid.Column="0" Grid.RowSpan="2" Grid.ColumnSpan="2" Margin="0,0,10,10" Style="{StaticResource Tile}">
@@ -1600,6 +2011,16 @@ $Xaml = @'
               </StackPanel>
             </Grid>
           </Button>
+
+          <Button x:Name="TileSeries" Grid.Row="3" Grid.Column="0" Grid.ColumnSpan="4" Margin="0,0,10,10" Style="{StaticResource Tile}" Background="#1F2A1F">
+            <DockPanel>
+              <TextBlock DockPanel.Dock="Left" Text="&#xEDA2;" FontFamily="{StaticResource Icons}" FontSize="34" Foreground="#3FB337" Margin="0,0,18,0" VerticalAlignment="Center"/>
+              <StackPanel VerticalAlignment="Center">
+                <TextBlock Text="Xbox Series X|S drive" FontFamily="{StaticResource DisplaySemi}" FontSize="16"/>
+                <TextBlock Text="Back up, clone or restore the internal SSD sector by sector, including a failing one. Experimental." Foreground="#9AA0A6" FontSize="12.5" TextWrapping="Wrap"/>
+              </StackPanel>
+            </DockPanel>
+          </Button>
         </Grid>
 
         <!-- Right column: what you need -->
@@ -1674,6 +2095,30 @@ $Xaml = @'
           <Button x:Name="BtnTaskHelp" Style="{StaticResource Ghost}" HorizontalAlignment="Left" Margin="0,0,0,28" ToolTip="F1">
             <StackPanel Orientation="Horizontal"><TextBlock Text="&#xE897;" FontFamily="{StaticResource Icons}" Margin="0,2,8,0"/><TextBlock Text="How this works"/></StackPanel>
           </Button>
+
+          <StackPanel x:Name="SecSeries">
+            <TextBlock Text="What do you want to do?" Style="{StaticResource SectionTitle}"/>
+            <WrapPanel Margin="0,0,0,24">
+              <RadioButton x:Name="SerBackup" Style="{StaticResource OptionTile}" GroupName="series" IsChecked="True">
+                <StackPanel>
+                  <TextBlock Text="Back up to an image" FontFamily="{StaticResource DisplaySemi}" FontSize="15"/>
+                  <TextBlock Text="Copy every sector of the console's drive to a file on this PC. Do this first." Foreground="#9AA0A6" FontSize="12.5" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                </StackPanel>
+              </RadioButton>
+              <RadioButton x:Name="SerClone" Style="{StaticResource OptionTile}" GroupName="series">
+                <StackPanel>
+                  <TextBlock Text="Clone to another drive" FontFamily="{StaticResource DisplaySemi}" FontSize="15"/>
+                  <TextBlock Text="Copy every sector straight onto a replacement SSD." Foreground="#9AA0A6" FontSize="12.5" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                </StackPanel>
+              </RadioButton>
+              <RadioButton x:Name="SerRestore" Style="{StaticResource OptionTile}" GroupName="series">
+                <StackPanel>
+                  <TextBlock Text="Restore an image" FontFamily="{StaticResource DisplaySemi}" FontSize="15"/>
+                  <TextBlock Text="Write a saved image onto a replacement SSD." Foreground="#9AA0A6" FontSize="12.5" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                </StackPanel>
+              </RadioButton>
+            </WrapPanel>
+          </StackPanel>
 
           <StackPanel x:Name="SecSource">
             <DockPanel Margin="0,0,0,0">
@@ -1975,6 +2420,7 @@ $clockTimer.Start()
 $script:FolderKind = 'backup'
 $script:FolderByKind = @{
     backup = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Xbox HDD Backup'
+    image  = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Xbox Series backups\series-drive.img'
     osu    = $(if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE 'Downloads\OSU1.zip')) { Join-Path $env:USERPROFILE 'Downloads\OSU1.zip' } else { '' })
 }
 $ui.TxtFolder.Text = $script:FolderByKind.backup
@@ -2014,6 +2460,8 @@ function Get-DriveItems {
         $cls = Get-DiskGuidClass $d.Guid
         $isXbox = $parts.Count -eq 5 -and $found -eq 5
         $isVirtual = [string]$d.BusType -eq 'File Backed Virtual'
+        $hasHidden = $false
+        if ($d.PartitionStyle -eq 'RAW' -and -not $isProtected) { $hasHidden = [XboxHdd.Raw]::HasData([int]$d.Number, 1MB) }
         $model = ($d.FriendlyName -replace '\s+', ' ').Trim()
         $serial = ([string]$d.SerialNumber).Trim()
         $modelLine = if ($isVirtual) { $(if ($testNames.ContainsKey([int]$d.Number)) { $testNames[[int]$d.Number] } else { 'Virtual disk' }) }
@@ -2023,6 +2471,7 @@ function Get-DriveItems {
         elseif ($isXbox -and $cls -eq 'Temporary') { $status = 'Xbox layout with temporary GUIDs. Needs Fix GUIDs.'; $sc = '#E8B339' }
         elseif ($isXbox -and $cls -and $realGuids -eq 5) { $status = "Xbox One drive, identifies as $cls"; $sc = '#3FB337' }
         elseif ($isXbox) { $status = 'Xbox layout, GUIDs need fixing'; $sc = '#E8B339' }
+        elseif ($d.PartitionStyle -eq 'RAW' -and $hasHidden) { $status = 'Has data Windows can''t read. Possibly a Series X|S drive.'; $sc = '#E8B339' }
         elseif ($d.PartitionStyle -eq 'RAW') { $status = $(if ($isVirtual) { 'Empty test drive' } else { 'Empty drive' }); $sc = '#C9CDD1' }
         else { $status = "$($parts.Count) partition(s), not an Xbox drive"; $sc = '#9AA0A6' }
 
@@ -2067,6 +2516,7 @@ function Get-DriveItems {
             UniqueId    = [string]$d.UniqueId
             SectorSize  = [int]$d.LogicalSectorSize
             IsVirtual   = $isVirtual
+            HasHiddenData = $hasHidden
         }
     }
     return $items
@@ -2110,6 +2560,8 @@ $Tasks = @{
                  Target = 'Xbox drive to restore to'; Scope = $true; Folder = 'required'; Run = 'Restore files'; Danger = $true }
     check   = @{ Title = 'Check for errors'; Desc = 'Runs chkdsk /f on each Xbox partition to find and repair file system errors.'
                  Target = 'Drive to check'; Run = 'Start check'; Danger = $false }
+    series  = @{ Title = 'Xbox Series X|S drive'; Desc = "Copies the Series X or Series S internal SSD sector by sector: to an image file, to another drive, or back again. A full copy of a console's own drive is known to boot that console; drives can't be moved between consoles. Unreadable sectors are retried one by one and logged. Experimental."
+                 Source = 'Xbox Series drive to copy from'; Target = 'Replacement drive (will be erased)'; Folder = 'image'; Series = $true; Run = 'Start'; Danger = $true }
     usb     = @{ Title = 'Prepare a USB update'; Desc = "Formats a USB stick as NTFS and puts the Offline System Update (OSU1) on it, ready for the console's Startup Troubleshooter. Use it after building a new drive, or whenever the console shows E100, E101, E102 or E106."
                  Target = 'USB stick (will be erased)'; Folder = 'osu'; Run = 'Erase and prepare stick'; Danger = $true }
     wipe    = @{ Title = 'Wipe a drive'; Desc = 'Removes every partition and GUID, leaving an empty disk. Use this to start over or to reuse an Xbox drive in a PC.'
@@ -2129,6 +2581,7 @@ function Show-Task([string]$mode) {
     $ui.HomeView.Visibility = 'Collapsed'; $ui.TaskView.Visibility = 'Visible'; $ui.HelpView.Visibility = 'Collapsed'
     $ui.TaskTitle.Text = $t.Title
     $ui.TaskDesc.Text = $t.Desc
+    $ui.SecSeries.Visibility = if ($t.Series) { 'Visible' } else { 'Collapsed' }
     $ui.SecSource.Visibility = if ($t.Source) { 'Visible' } else { 'Collapsed' }
     $ui.SecTarget.Visibility = if ($t.Target) { 'Visible' } else { 'Collapsed' }
     $ui.SourceTitle.Text = [string]$t.Source
@@ -2139,9 +2592,9 @@ function Show-Task([string]$mode) {
     $ui.SecCopy.Visibility = if ($t.Copy) { 'Visible' } else { 'Collapsed' }
     $ui.SecFolder.Visibility = if ($t.Folder) { 'Visible' } else { 'Collapsed' }
     $ui.SysPanel.Visibility = if ($t.Folder -eq 'optional') { 'Visible' } else { 'Collapsed' }
-    $ui.FolderTitle.Text = switch ($mode) { 'create' { 'System files' } 'restore' { 'Folder to restore from' } 'usb' { 'Update file' } default { 'Save backup to' } }
+    $ui.FolderTitle.Text = switch ($mode) { 'create' { 'System files' } 'restore' { 'Folder to restore from' } 'usb' { 'Update file' } 'series' { 'Image file' } default { 'Save backup to' } }
     # The folder box remembers a backup folder and an OSU1 file separately
-    $script:FolderKind = if ($t.Folder -eq 'osu') { 'osu' } else { 'backup' }
+    $script:FolderKind = if ($t.Folder -eq 'osu') { 'osu' } elseif ($t.Folder -eq 'image') { 'image' } else { 'backup' }
     $ui.TxtFolder.Text = [string]$script:FolderByKind[$script:FolderKind]
     $ui.BtnRunText.Text = $t.Run
     $ui.BtnRun.Style = $Window.FindResource($(if ($t.Danger) { 'DangerButton' } else { 'Primary' }))
@@ -2150,7 +2603,9 @@ function Show-Task([string]$mode) {
     $ui.ListSource.SelectedItem = $null; $ui.ListTarget.SelectedItem = $null
     # Helpful pre-selection: the only Xbox drive as source for upgrade/backup
     $xb = @($script:Disks | Where-Object { $_.IsXbox -and $_.Selectable })
-    if ($t.Source -and $xb.Count -eq 1) { $ui.ListSource.SelectedItem = $xb[0] }
+    if ($t.Source -and -not $t.Series -and $xb.Count -eq 1) { $ui.ListSource.SelectedItem = $xb[0] }
+    $hidden = @($script:Disks | Where-Object { $_.HasHiddenData -and $_.Selectable })
+    if ($t.Series -and $hidden.Count -eq 1) { $ui.ListSource.SelectedItem = $hidden[0] }
     if ($mode -in 'fix', 'check', 'restore' -and $xb.Count -eq 1) { $ui.ListTarget.SelectedItem = $xb[0] }
     $script:Suppress = $false
     Build-Layouts
@@ -2253,6 +2708,17 @@ function Test-OsuSource([string]$path) {
     return $result
 }
 
+function Test-ImageTarget([string]$path, $src) {
+    if (-not $path) { return 'Choose where to save the image.' }
+    if (-not [IO.Path]::IsPathRooted($path)) { return 'Enter a full path, such as D:\Xbox\series-x.img.' }
+    $root = [IO.Path]::GetPathRoot($path)
+    try { $drv = New-Object IO.DriveInfo $root } catch { return "That location isn't a drive." }
+    if (-not $drv.IsReady) { return "Drive $root isn't available." }
+    if ($src -and [double]$drv.AvailableFreeSpace -lt [double]$src.Size + 64MB) { return ("The image needs {0} free on {1}, which has {2}." -f (Format-Size $src.Size), $root, (Format-Size $drv.AvailableFreeSpace)) }
+    if ($src -and $drv.DriveFormat -eq 'FAT32' -and $src.Size -gt 4GB) { return "$root is FAT32, which can't hold files over 4 GB. Use an NTFS or exFAT drive." }
+    return $null
+}
+
 function Get-SelectedLayout {
     foreach ($c in $ui.LayoutPanel.Children) { if ($c.IsChecked) { return $c.Tag } }
     return $null
@@ -2294,11 +2760,32 @@ function Show-Preview($layout, [uint64]$size) {
     }
 }
 
+function Get-SeriesMode {
+    if ($ui.SerClone.IsChecked) { 'clone' } elseif ($ui.SerRestore.IsChecked) { 'restore' } else { 'backup' }
+}
+
 function Update-Task {
     if (-not $Tasks.ContainsKey($script:Mode) -or $script:Suppress) { return }
     $t = $Tasks[$script:Mode]
-    $src = $ui.ListSource.SelectedItem
-    $dst = $ui.ListTarget.SelectedItem
+    if ($t.Series) {
+        # One page, three jobs: show only the sections the chosen job needs
+        $sm = Get-SeriesMode
+        $t = $t.Clone()
+        if ($sm -eq 'restore') { $t.Source = $null }
+        if ($sm -eq 'backup') { $t.Target = $null; $t.Danger = $false; $t.Run = 'Start backup' }
+        if ($sm -eq 'clone') { $t.Folder = $null; $t.Run = 'Erase and clone' }
+        if ($sm -eq 'restore') { $t.Run = 'Erase and restore' }
+        $ui.SecSource.Visibility = if ($t.Source) { 'Visible' } else { 'Collapsed' }
+        $ui.SecTarget.Visibility = if ($t.Target) { 'Visible' } else { 'Collapsed' }
+        $ui.SecFolder.Visibility = if ($t.Folder) { 'Visible' } else { 'Collapsed' }
+        $ui.BtnRefresh2.Visibility = if ($t.Source) { 'Collapsed' } else { 'Visible' }
+        $ui.FolderTitle.Text = if ($sm -eq 'backup') { 'Save the image as' } else { 'Image to restore' }
+        $ui.BtnRunText.Text = $t.Run
+        $ui.BtnRun.Style = $Window.FindResource($(if ($t.Danger) { 'DangerButton' } else { 'Primary' }))
+        $ui.BtnRunIcon.Text = if ($t.Danger) { [string][char]0xE7BA } else { [string][char]0xE768 }
+    }
+    $src = if ($t.Source) { $ui.ListSource.SelectedItem } else { $null }
+    $dst = if ($t.Target) { $ui.ListTarget.SelectedItem } else { $null }
     $layout = Get-SelectedLayout
     $problem = $null; $warn = $null
 
@@ -2307,7 +2794,7 @@ function Update-Task {
         if ($src) { Add-ReviewRow 'From' "Disk $($src.Number), $($src.SizeText)" $src.Model } else { Add-ReviewRow 'From' 'No drive selected' '' }
     }
     if ($t.Target) {
-        $verb = switch ($script:Mode) { 'upgrade' { 'Erase and build' } 'create' { 'Erase and build' } 'wipe' { 'Wipe' } 'fix' { 'Fix' } 'check' { 'Check' } 'restore' { 'Restore to' } }
+        $verb = switch ($script:Mode) { 'upgrade' { 'Erase and build' } 'create' { 'Erase and build' } 'wipe' { 'Wipe' } 'fix' { 'Fix' } 'check' { 'Check' } 'restore' { 'Restore to' } 'series' { 'Erase and write to' } default { 'Drive' } }
         if ($dst) { Add-ReviewRow $verb "Disk $($dst.Number), $($dst.SizeText)" $dst.Model } else { Add-ReviewRow $verb 'No drive selected' '' }
     }
     if ($t.Layout -and $layout) {
@@ -2322,6 +2809,8 @@ function Update-Task {
         else { Add-ReviewRow 'System files' 'None' 'Install them from a USB stick afterwards' }
     }
     if ($t.Folder -eq 'osu') { Add-ReviewRow 'Update' 'Offline System Update (OSU1)' $ui.TxtFolder.Text }
+    if ($t.Folder -eq 'image') { Add-ReviewRow $(if ((Get-SeriesMode) -eq 'backup') { 'Save image to' } else { 'Image' }) ([IO.Path]::GetFileName($ui.TxtFolder.Text)) $ui.TxtFolder.Text }
+    if ($t.Series) { Add-ReviewRow 'Method' 'Every sector, then a full SHA-256 check' 'Unreadable sectors are retried one by one, zero-filled and logged' }
     $sysOn = $t.Folder -eq 'optional' -and -not $ui.SysNone.IsChecked
     $ui.BtnGetOsu.Visibility = if ($t.Folder -eq 'osu') { 'Visible' } else { 'Collapsed' }
     $ui.SysHint.Visibility = if ($t.Folder -in 'optional', 'osu') { 'Visible' } else { 'Collapsed' }
@@ -2329,7 +2818,12 @@ function Update-Task {
         elseif ($ui.SysBackup.IsChecked) { 'Choose the folder you backed up to. It contains a System_Update folder.' }
         else { 'The drive will have no system software yet. Afterwards, the tool can prepare a USB stick with the Offline System Update for the console.' }
 
-    $ui.FolderRow.Visibility = if (($t.Folder -in 'required', 'osu') -or $sysOn) { 'Visible' } else { 'Collapsed' }
+    $ui.FolderRow.Visibility = if (($t.Folder -in 'required', 'osu', 'image') -or $sysOn) { 'Visible' } else { 'Collapsed' }
+    if ($t.Folder -eq 'image') {
+        $ui.SysHint.Visibility = 'Visible'
+        $ui.SysHint.Text = if ((Get-SeriesMode) -eq 'backup') { 'A full image is as big as the drive (about 1 TB for a Series X), so save it on a drive with that much free space.' }
+                           else { 'Choose an .img made with Back up to an image. Its .json details file is used to check it, if it is next to it.' }
+    }
 
     if ($t.Layout -and $t.Layout -ne 'guid' -and $dst) { Show-Preview $layout $dst.Size } else { $ui.PreviewBox.Visibility = 'Collapsed' }
 
@@ -2341,11 +2835,17 @@ function Update-Task {
     elseif ($t.Folder -eq 'required' -and -not $ui.TxtFolder.Text.Trim()) { $problem = 'Choose a folder.' }
     elseif ($script:Mode -eq 'restore' -and -not (Test-Path -LiteralPath $ui.TxtFolder.Text)) { $problem = "That folder doesn't exist." }
     elseif ($script:Mode -eq 'create' -and $ui.SysBackup.IsChecked -and -not (Test-Path -LiteralPath (Join-Path $ui.TxtFolder.Text 'System_Update'))) { $problem = "There's no System_Update folder in that backup folder." }
+    elseif ($t.Series -and $t.Folder -and -not $ui.TxtFolder.Text.Trim()) { $problem = 'Choose the image file.' }
+    elseif ($t.Series -and (Get-SeriesMode) -eq 'restore' -and -not (Test-Path -LiteralPath $ui.TxtFolder.Text.Trim() -PathType Leaf)) { $problem = "That image file doesn't exist." }
+    elseif ($t.Series -and (Get-SeriesMode) -eq 'backup' -and ($imgProblem = Test-ImageTarget $ui.TxtFolder.Text.Trim() $src)) { $problem = $imgProblem }
+    elseif ($t.Series -and $dst -and $src -and $dst.Size -lt $src.Size) { $problem = "Disk $($dst.Number) is smaller than disk $($src.Number). A sector-by-sector copy needs a drive at least as big." }
+    elseif ($t.Series -and $dst -and (Get-SeriesMode) -eq 'restore' -and (Test-Path -LiteralPath $ui.TxtFolder.Text.Trim() -PathType Leaf) -and $dst.Size -lt (Get-Item -LiteralPath $ui.TxtFolder.Text.Trim()).Length) { $problem = "Disk $($dst.Number) is smaller than the image." }
+    elseif ($t.Series -and $src -and $src.IsXbox) { $problem = "Disk $($src.Number) is an Xbox One drive. Use the other tasks for Xbox One drives." }
     elseif ($script:Mode -eq 'usb' -and ($osuProblem = Test-OsuSource $ui.TxtFolder.Text.Trim())) { $problem = $osuProblem }
     elseif ($script:Mode -eq 'usb' -and $dst.IsXbox) { $problem = "Disk $($dst.Number) is an Xbox drive, not a USB stick. Pick your USB stick." }
     elseif ($script:Mode -eq 'usb' -and $dst.Size -lt 6e9) { $problem = "Disk $($dst.Number) is too small. The update needs a USB stick of at least 8 GB." }
 
-    if (-not $problem -and $dst -and -not $dst.IsVirtual -and $ui.ChkTestLock.IsChecked -and $script:Mode -in 'create', 'upgrade', 'fix', 'restore', 'wipe' -and @($script:Disks | Where-Object { $_.IsVirtual }).Count) {
+    if (-not $problem -and $dst -and -not $dst.IsVirtual -and $ui.ChkTestLock.IsChecked -and ($script:Mode -in 'create', 'upgrade', 'fix', 'restore', 'wipe' -or ($t.Series -and $t.Target)) -and @($script:Disks | Where-Object { $_.IsVirtual }).Count) {
         $problem = "Test drives are connected, so only test drives can be changed. Disk $($dst.Number) is a real drive. To use it, turn off the lock on home under Test drives."
     }
     if (-not $problem) {
@@ -2369,6 +2869,10 @@ function Update-Task {
         }
         if ($dst -and $dst.Size -gt 2.2e12 -and $t.Layout -eq 'all') { $warn = 'This drive is bigger than 2 TB. The console can only use about 1.9 TB of it for games.' }
         if ($script:Mode -eq 'usb' -and $dst -and ($dst.Size -gt 300e9 -or ($dst.Bus -ne 'USB' -and -not $dst.IsVirtual))) { $warn = "Disk $($dst.Number) looks like a hard drive rather than a USB stick. Check it's the right one: everything on it will be erased." }
+        if ($t.Series -and $dst -and $src -and $dst.Size -gt $src.Size) { $warn = "Disk $($dst.Number) is bigger than the source. The copy works, but the extra space stays unused and it isn't confirmed that the console accepts a larger or different SSD." }
+        if ($t.Series -and $dst -and -not $warn) { $warn = 'Only a copy of a console''s own drive works in that console. Keep the original drive and your image until the new drive has booted.' }
+        if ($t.Series -and -not $dst -and $src -and $src.HasHiddenData) { $warn = "Windows can't read this drive's layout, which is normal for a Series drive. If Windows ever offers to initialise it, choose Cancel: initialising destroys data that can't be recreated." }
+        if ($script:Mode -in 'create', 'upgrade', 'wipe', 'usb' -and $dst -and $dst.HasHiddenData) { $warn = "Disk $($dst.Number) has data Windows can't read. If it is an Xbox Series X|S drive, back it up with the Series X|S task first: erasing it can't be undone." }
         if ($script:Mode -eq 'create' -and $dst -and $dst.IsXbox) { $warn = "Disk $($dst.Number) is an Xbox drive. Everything on it, including games, will be erased." }
         if ($t.Layout -and $t.Layout -ne 'guid' -and $dst -and $dst.SectorSize -and $dst.SectorSize -ne 512) { $warn = "Disk $($dst.Number) uses $($dst.SectorSize)-byte sectors. Xbox One consoles expect 512-byte sectors, so this drive may not work in the console." }
     }
@@ -2397,7 +2901,8 @@ $HelpTopics = @(
             'Original drive is dead or missing: Build a new drive, then Prepare a USB update and run it on the console.',
             'Console shows E100, E101, E102 or E106: Prepare a USB update and run Offline system update.',
             'A drive built by this tool or the original script will not boot: Fix GUIDs, then Check for errors.',
-            'Only one adapter: Back up System Update to the PC, swap drives, Build a new drive, then Restore.') }
+            'Only one adapter: Back up System Update to the PC, swap drives, Build a new drive, then Restore.',
+            'Xbox Series X or Series S: use series x|s to back up, clone or restore the internal SSD. The other tasks are for Xbox One drives only.') }
         @{ Tip = 'New to this? Rehearse first with test drives (see Practise with test drives). Press F1 on any task page to jump to its instructions, and Esc to go back to home.' }
         @{ Warn = 'Tasks that build or wipe a drive erase it completely. Double-check the disk number before you confirm.' }
        ) }
@@ -2484,6 +2989,36 @@ $HelpTopics = @(
         @{ P = @('Original Xbox One consoles on a very old system version may need OSU2 or OSU3 before OSU1. The Xbox download page explains which file you need.') }
        ) }
 
+    @{ Id = 'series'; Title = 'Xbox Series X|S drives'; Intro = 'Series X and Series S consoles keep their internal SSD tied to the console, and start up from a hidden area on it. A full copy of a console''s own drive boots that console. A blank SSD, or a drive from another console, does not. This task makes and restores those full copies.'
+       Sections = @(
+        @{ H = 'What is known'; Bullets = @(
+            'A sector-by-sector clone of a console''s own SSD has booted that console in public tests.',
+            'A drive from another Series X does not boot, and a Series X drive does not work as a Series S internal drive.',
+            'Standard M.2 2230 SSDs may not be accepted (error E109). The original drives are a WD SN530 variant. A drive of the same model is the safest replacement.',
+            'Whether a larger drive is accepted is not confirmed. If it is, the extra space stays unused.',
+            'There is no public way to recreate a dead drive''s console-specific data. A backup made while the drive still works is what makes a repair possible later.') }
+        @{ H = 'Back up first'; Steps = @(
+            'Open the console following a teardown guide for your model, and remove the internal SSD.',
+            'Connect it to the PC with an M.2 NVMe USB enclosure that accepts 2230 drives, or an M.2 slot with a 2230 adapter.',
+            'If Windows offers to initialise the disk, choose Cancel. Initialising destroys data that cannot be recreated.',
+            'Go to series x|s, choose Back up to an image, select the drive, and choose where to save the image. It needs as much free space as the drive''s size.',
+            'Start. The tool takes the drive offline in Windows so nothing can write to it, reads every sector, then checks the whole image with SHA-256.',
+            'Keep the .img file together with its .json and .sha256 files. Copy them to a second place too.') }
+        @{ H = 'Clone or restore to a replacement'; Steps = @(
+            'Connect the replacement SSD, ideally the same model and size as the original.',
+            'To copy directly, choose Clone to another drive and pick the original and the replacement. To use a saved image, choose Restore an image.',
+            'Confirm. The replacement is erased, written sector by sector and checked against the source.',
+            'The replacement is left offline in Windows, so Windows cannot change it. Unplug it and install it in the same console.') }
+        @{ H = 'Rehearse first with test drives'; Steps = @(
+            'On home, under Test drives, create the 8 GB test drive and the 500 GB test drive.',
+            'In Windows Disk Management, initialise the 8 GB test drive, create a volume on it and copy a few files to it, so it has data like a real drive.',
+            'Back up the 8 GB test drive to an image. Check the log ends with the SHA-256 verification.',
+            'Clone the 8 GB test drive to the 500 GB test drive, then restore the image to it as well. Both must finish with a verified match.',
+            'When you are done, delete the image file and select Delete test drive files on home.') }
+        @{ H = 'Salvaging a failing drive'; P = @('If parts of the drive cannot be read, the tool retries that area one sector at a time, fills only the sectors that still fail with zeros, and lists them in the log and the .json file. Everything readable is kept. If the unreadable sectors fall in the system area the copy may not boot, but it is the best copy that can be made. Make it before the drive gets worse.') }
+        @{ Warn = 'This is experimental and has not yet been tried with a real Series X|S SSD. Rehearse on test drives first, and never erase or reuse the original drive until a copy has booted in the console.' }
+       ) }
+
     @{ Id = 'fix'; Title = 'Fix GUIDs'; Intro = 'Writes the real Xbox disk and partition GUIDs onto a drive without touching its files. Run it after Upgrade, or on any Xbox drive that the console does not recognise.'
        Sections = @(
         @{ H = 'Steps'; Steps = @(
@@ -2553,7 +3088,7 @@ $HelpTopics = @(
         @{ H = 'Where are the logs?'; P = @('Every run writes a log to %LOCALAPPDATA%\XboxHddTool\logs. Use the Open logs tile on home, or Open log file on the run screen. Include the log when asking for help on a forum.') }
        ) }
 )
-$HelpForMode = @{ usb = 'usb'; upgrade = 'upgrade'; create = 'create'; fix = 'fix'; backup = 'backup'; restore = 'backup'; check = 'check'; wipe = 'wipe' }
+$HelpForMode = @{ usb = 'usb'; series = 'series'; upgrade = 'upgrade'; create = 'create'; fix = 'fix'; backup = 'backup'; restore = 'backup'; check = 'check'; wipe = 'wipe' }
 
 function New-Text([string]$text, [double]$size = 15, [string]$color = '#D6D9DC', [string]$font = $null) {
     $t = New-Object System.Windows.Controls.TextBlock
@@ -2686,6 +3221,9 @@ function Confirm-Erase($item, [string]$title, [string]$body, [string]$okText) {
             $phrase = 'ERASE MY XBOX DRIVE'
             $warn = if ($used -gt 2GB) { "This is a real Xbox drive with $(Format-Size $used) on it: the console's system files and any games, apps and saves stored on it. This can't be undone." }
                     else { "This is a real Xbox drive. It looks nearly empty ($(Format-Size $used) used), but check it isn't your console's drive." }
+        } elseif ($item.HasHiddenData) {
+            $phrase = "ERASE DISK $($item.Number)"
+            $warn = "Windows can't read this drive's layout, but it contains data. If it is an Xbox Series X|S drive, its data can't be recreated once erased."
         } elseif ($used -gt 1GB) {
             $phrase = "ERASE DISK $($item.Number)"
             $warn = "This drive holds $(Format-Size $used) of files."
@@ -2865,6 +3403,25 @@ $ui.BtnRun.Add_Click({
             if (-not (Show-Confirm 'Check and repair?' "chkdsk will scan each Xbox partition on $dName and fix any errors it finds. The partitions are briefly dismounted." 'Start check' $null $false)) { return }
             Start-Job2 $plan 'Checking for errors' $dName
         }
+        'series' {
+            $plan.SeriesMode = Get-SeriesMode
+            if ($plan.SeriesMode -eq 'restore') { $plan.Remove('Source'); $plan.Remove('SourceIdent') }
+            if ($plan.SeriesMode -eq 'backup') { $plan.Remove('Target'); $plan.Remove('TargetIdent') }
+            if ($plan.SeriesMode -ne 'clone') { $plan.ImagePath = $ui.TxtFolder.Text.Trim() }
+            switch ($plan.SeriesMode) {
+                'backup' {
+                    Start-Job2 $plan 'Backing up the Series drive' "Disk $($src.Number), $($src.Model), to $($plan.ImagePath)"
+                }
+                'clone' {
+                    if (-not (Confirm-Erase $dst "Erase disk $($dst.Number)?" "Everything on $dName will be replaced with an exact copy of disk $($src.Number) ($($src.Model))." 'Erase and clone')) { return }
+                    Start-Job2 $plan 'Cloning the Series drive' "Disk $($src.Number) to disk $($dst.Number)"
+                }
+                'restore' {
+                    if (-not (Confirm-Erase $dst "Erase disk $($dst.Number)?" "Everything on $dName will be replaced with the contents of $([IO.Path]::GetFileName($plan.ImagePath))." 'Erase and restore')) { return }
+                    Start-Job2 $plan 'Restoring the Series drive' "$([IO.Path]::GetFileName($plan.ImagePath)) to disk $($dst.Number)"
+                }
+            }
+        }
         'usb' {
             $plan.OsuPath = $ui.TxtFolder.Text.Trim()
             if (-not (Confirm-Erase $dst "Erase disk $($dst.Number)?" "Everything on $dName will be erased, and the stick will be formatted as NTFS with the Xbox offline update on it." 'Erase and prepare')) { return }
@@ -2895,6 +3452,7 @@ $TestDefs = @(
     [pscustomobject]@{ Key = 't500'; File = 'xbox-test-500gb.vhdx'; Label = '500 GB test drive'; MB = 476940 }
     [pscustomobject]@{ Key = 't2tb'; File = 'xbox-test-2tb.vhdx';   Label = '2 TB test drive';   MB = 1907729 }
     [pscustomobject]@{ Key = 't4tb'; File = 'xbox-test-4tb.vhdx';   Label = '4 TB test drive';   MB = 3815447 }
+    [pscustomobject]@{ Key = 't8gb'; File = 'xbox-test-8gb.vhdx';   Label = '8 GB test drive (Series practice)'; MB = 8192 }
 )
 
 function Get-TestState($def) {
@@ -2971,14 +3529,14 @@ $ui.BtnDeleteTests.Add_Click({
 #endregion
 
 #region --- Wiring -------------------------------------------------------------------------
-$navMap = @{ NavHome = 'home'; NavUpgrade = 'upgrade'; NavCreate = 'create'; NavFix = 'fix'; NavBackup = 'backup'; NavRestore = 'restore'; NavCheck = 'check'; NavWipe = 'wipe'; NavUsb = 'usb' }
+$navMap = @{ NavHome = 'home'; NavUpgrade = 'upgrade'; NavCreate = 'create'; NavFix = 'fix'; NavBackup = 'backup'; NavRestore = 'restore'; NavCheck = 'check'; NavWipe = 'wipe'; NavUsb = 'usb'; NavSeries = 'series' }
 foreach ($k in $navMap.Keys) {
     $ui[$k].Add_Checked({ $m = $navMap[$this.Name]; if ($m -eq 'home') { Show-Home } else { Show-Task $m } })
 }
 $ui.NavHelp.Add_Checked({ $id = $script:PendingHelp; $script:PendingHelp = 'start'; Show-Help $id })
 $ui.BtnHomeHelp.Add_Click({ Open-HelpFor 'start' })
 $ui.BtnTaskHelp.Add_Click({ Open-HelpFor $HelpForMode[$script:Mode] })
-$tileMap = @{ TileUsb = 'NavUsb'; TileUpgrade = 'NavUpgrade'; TileCreate = 'NavCreate'; TileFix = 'NavFix'; TileBackup = 'NavBackup'; TileRestore = 'NavRestore'; TileCheck = 'NavCheck'; TileWipe = 'NavWipe' }
+$tileMap = @{ TileSeries = 'NavSeries'; TileUsb = 'NavUsb'; TileUpgrade = 'NavUpgrade'; TileCreate = 'NavCreate'; TileFix = 'NavFix'; TileBackup = 'NavBackup'; TileRestore = 'NavRestore'; TileCheck = 'NavCheck'; TileWipe = 'NavWipe' }
 foreach ($k in $tileMap.Keys) {
     $ui[$k].Add_Click({ $ui[$tileMap[$this.Name]].IsChecked = $true })
 }
@@ -3005,10 +3563,25 @@ $ui.ScopeUpdate.Add_Checked({ Update-Task })
 $ui.ScopeAll.Add_Checked({ Update-Task })
 $ui.ChkUser.Add_Click({ Update-Task })
 $ui.SysNone.Add_Checked({ Update-Task })
+foreach ($rb in 'SerBackup', 'SerClone', 'SerRestore') { $ui[$rb].Add_Checked({ Update-Task }) }
 $ui.SysBackup.Add_Checked({ Update-Task })
 $ui.BtnGetOsu.Add_Click({ Start-Process 'https://www.xbox.com/xboxone/osu1' })
 $ui.TxtFolder.Add_TextChanged({ $script:FolderByKind[$script:FolderKind] = $ui.TxtFolder.Text; Update-Task })
 $ui.BtnBrowse.Add_Click({
+    if ($script:Mode -eq 'series') {
+        if ((Get-SeriesMode) -eq 'backup') {
+            $fd = New-Object System.Windows.Forms.SaveFileDialog
+            $fd.Title = 'Save the drive image as'
+            $fd.OverwritePrompt = $true
+        } else {
+            $fd = New-Object System.Windows.Forms.OpenFileDialog
+            $fd.Title = 'Choose a drive image'
+        }
+        $fd.Filter = 'Disk image (*.img)|*.img|All files (*.*)|*.*'
+        if ($ui.TxtFolder.Text) { try { $fd.InitialDirectory = Split-Path $ui.TxtFolder.Text; $fd.FileName = Split-Path $ui.TxtFolder.Text -Leaf } catch { } }
+        if ($fd.ShowDialog() -eq 'OK') { $ui.TxtFolder.Text = $fd.FileName }
+        return
+    }
     if ($script:Mode -eq 'usb') {
         $fd = New-Object System.Windows.Forms.OpenFileDialog
         $fd.Title = 'Choose the OSU1 zip, or any file inside the extracted $SystemUpdate folder'

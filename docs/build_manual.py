@@ -313,7 +313,9 @@ def build():
                 ["Fix GUIDs", "Writes the real Xbox drive identity without touching files. The second half of an upgrade."],
                 ["Back up and Restore", "Copies Xbox partitions to a folder on your PC and back."],
                 ["Check", "Finds and repairs file system errors on every Xbox partition."],
-                ["Wipe", "Removes everything, leaving an empty disk."]], [1.35 * inch, None])
+                ["Wipe", "Removes everything, leaving an empty disk."],
+                ["Series X|S drive", "Backs up, clones or restores a Series X or Series S internal SSD sector by sector. "
+                                     "Experimental."]], [1.35 * inch, None])
     s += [P("What you need", h2)]
     s += bullets(["A PC with Windows 10 or Windows 11 and an administrator account.",
                   "A way to connect drives: a SATA-to-USB adapter or dock, or a spare SATA port inside a desktop PC. "
@@ -367,6 +369,8 @@ def build():
                 ["Xbox layout with temporary GUIDs", "Built by Upgrade. Run Fix GUIDs before using it in the console."],
                 ["Empty drive", "No partitions. Ready to build."],
                 ["Windows drive. Protected.", "Holds Windows or drive C:. It can never be selected."],
+                ["Has data Windows can't read", "Not empty, even though Windows sees no partitions. Possibly a Series X|S "
+                                                 "drive: back it up before doing anything else."],
                 ["Test drive (blue label)", "A virtual practice drive. See the chapter on test drives."]],
                 [2.3 * inch, None])
     s += [P("The run screen", h2),
@@ -465,6 +469,43 @@ def build():
           P("Removes every partition and GUID and leaves an empty disk. Use it to start over after an interrupted "
             "build, or to reuse an old Xbox drive in a PC.")]
 
+    # 7b ------------------------------------------------------------------------------------
+    s += chapter("Xbox Series X|S drives", "Series X and Series S consoles tie their internal SSD to the console and start "
+                 "up from a hidden area on it. This task makes and restores complete, sector-by-sector copies of that drive.")
+    s += [P("What is known", h2)]
+    s += table([["Situation", "Result"],
+                ["Clone of the console's own SSD", "Boots that console in public tests."],
+                ["SSD from another console", "Does not boot."],
+                ["Series X SSD in a Series S", "Not accepted as the internal drive."],
+                ["Blank or standard M.2 2230 SSD", "May be rejected (E109). The originals are a WD SN530 variant."],
+                ["Larger replacement SSD", "Not confirmed. A clone works, but the extra space stays unused."],
+                ["Dead drive with no backup", "No public way to recreate its console-specific data."]],
+                [2.2 * inch, None])
+    s += [Callout("danger", "When the SSD is connected to a PC, Windows may offer to initialise it. Choose <b>Cancel</b>. "
+                            "Initialising destroys data that cannot be recreated.", title="Never initialise")]
+    s += [P("Back up first", h2)]
+    s += steps(["Remove the SSD from the console following a teardown guide for your model, and connect it with an "
+                "M.2 NVMe USB enclosure that accepts 2230 drives.",
+                "Go to <b>series x|s</b>, choose <b>Back up to an image</b>, select the drive, and choose where to save the "
+                "image. It needs as much free space as the drive's size, about 1 TB for a Series X.",
+                "Start. The drive is taken offline in Windows so nothing can write to it, every sector is read, and the "
+                "image is checked against what was read with SHA-256.",
+                "Keep the <i>.img</i> file with its <i>.json</i> and <i>.sha256</i> files, and copy them to a second place."])
+    s += [P("Clone or restore", h2)]
+    s += steps(["Connect a replacement SSD, ideally the same model and at least the same size.",
+                "Choose <b>Clone to another drive</b> to copy straight from the original, or <b>Restore an image</b> to "
+                "write a saved image.",
+                "Confirm. The replacement is erased, written sector by sector and verified.",
+                "The replacement is left offline in Windows so nothing can change it. Install it in the same console."])
+    s += [P("Salvaging a failing drive", h2),
+          P("If an area can't be read, the tool retries it one sector at a time, keeps everything readable, fills only "
+            "the sectors that still fail with zeros, and lists them in the log and the <i>.json</i> file. If those sectors "
+            "are in the system area the copy may not boot, but it is the best copy possible. Make it before the drive "
+            "gets worse.")]
+    s += [Callout("warn", "This feature is experimental and hasn't yet been tried with a real Series X|S SSD. Rehearse "
+                          "with the 8 GB test drive first, and keep the original drive until a copy has booted.",
+                  title="Experimental")]
+
     # 8 -------------------------------------------------------------------------------------
     s += chapter("Practise with test drives", "Test drives are virtual hard disks stored as files on your PC. Windows "
                  "treats them exactly like real drives, so you can rehearse every task without touching hardware.")
@@ -478,8 +519,8 @@ def build():
                          "a rehearsal from erasing a real drive by mistake. Turn it off when you're ready to work on "
                          "real hardware.", title="Test-drive lock"),
           P("Test drive files start tiny and grow only with the data written to them. Windows disconnects them when it "
-            "restarts; select Connect to bring them back. A 4 TB test drive is included so you can see how drives "
-            "over 2 TB are handled.")]
+            "restarts; select Connect to bring them back. A 4 TB test drive shows how drives over 2 TB are handled, "
+            "and an 8 GB test drive is for rehearsing the Series X|S tasks without copying hundreds of gigabytes.")]
 
     # 9 -------------------------------------------------------------------------------------
     s += chapter("How the tool keeps your data safe")
@@ -496,7 +537,9 @@ def build():
                                            "GUID and name is compared. Formatting is checked the same way."],
                 ["Copy verification", "Every copy is followed by a comparison pass, and USB update files are checked "
                                       "with SHA-256."],
-                ["Test-drive lock", "While test drives are connected, only test drives can be changed."]],
+                ["Test-drive lock", "While test drives are connected, only test drives can be changed."],
+                ["Unreadable-data check", "A drive with data Windows can't read is never shown as empty, and erasing it "
+                                          "needs <b>ERASE DISK n</b> typed in."]],
                 [1.7 * inch, None])
     s += [P("How the disk is written", h2),
           P("The partition table is created through Windows' own partition manager rather than by typing answers into a "
@@ -509,6 +552,8 @@ def build():
         ("The console shows E100, E101, E102 or E106",
          "The system software is missing or damaged. Prepare a USB update and choose Offline system update on the "
          "Troubleshoot screen. This is normal for a newly built drive."),
+        ("Windows asks to initialise a disk", "Choose Cancel. It is probably an Xbox Series X|S drive, or another "
+         "drive Windows can't read. Initialising it destroys data."),
         ("A drive does not appear", "Select Refresh drives. 3.5-inch drives need a powered adapter. Try another port or "
          "cable, and check Disk Management: if the drive shows as Offline, right-click it and choose Online."),
         ("The button stays disabled", "Read the line above the button: it says exactly what is missing or blocked, for "
